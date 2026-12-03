@@ -126,22 +126,35 @@ class HangmanClient:
     def _print_state_update(self, payload: dict) -> None:
         last = payload.get("last_move", {})
         players = payload.get("players", {})
+        room_phase = payload.get("room_phase", "")
+        notice = payload.get("notice")
         self.active_player = payload.get("active_player")
 
-        outcome = "HIT" if last.get("correct") else "MISS"
-        print(
-            f"\n[MOVE] {last.get('player_id')} guessed {last.get('guess_type')} "
-            f"'{last.get('guess')}' -> {outcome}"
-        )
+        if notice:
+            print(f"\n[NOTICE] {notice}")
+
+        guess_type = last.get("guess_type")
+        if guess_type in ("LETTER", "WORD"):
+            outcome = "HIT" if last.get("correct") else "MISS"
+            print(
+                f"\n[MOVE] {last.get('player_id')} guessed {guess_type} "
+                f"'{last.get('guess')}' -> {outcome}"
+            )
+        elif not notice:
+            print("\n[STATE] Board snapshot updated.")
+
         for name, pdata in players.items():
             wrong = ", ".join(pdata.get("wrong_letters", [])) or "none"
+            conn_tag = "" if pdata.get("connected", True) else " [OFFLINE]"
             print(
-                f"  {name:12s} | Word: {pdata.get('masked_word')} | "
+                f"  {name:12s}{conn_tag:10s} | Word: {pdata.get('masked_word')} | "
                 f"Wrong: [{wrong}] | Remaining: {pdata.get('wrong_remaining')} | "
                 f"Status: {pdata.get('status')}"
             )
 
-        if self.active_player:
+        if room_phase == "PAUSED_RECONNECT":
+            print("[PAUSED] Waiting for disconnected player to reconnect...")
+        elif self.active_player:
             turn_note = "(YOUR TURN)" if self.active_player == self.alias else "(Opponent's turn)"
             print(f"[TURN] Active player: {self.active_player} {turn_note}")
 
@@ -183,7 +196,8 @@ class HangmanClient:
                 elif mtype == "GAME_START":
                     self.active_player = payload.get("active_player")
                     self.word_length = payload.get("word_length", 0)
-                    print("\n=== GAME STARTED ===")
+                    tag = "GAME RESUMED" if payload.get("reconnected") else "GAME STARTED"
+                    print(f"\n=== {tag} ===")
                     print(f"Role: {payload.get('your_role')} | Opponent: {payload.get('opponent')}")
                     print(
                         f"Your word length: {self.word_length} | "
@@ -191,7 +205,7 @@ class HangmanClient:
                         f"Max wrong guesses: {payload.get('max_wrong_guesses')}"
                     )
                     turn_note = "(YOUR TURN)" if self.active_player == self.alias else "(Opponent's turn)"
-                    print(f"First turn: {self.active_player} {turn_note}")
+                    print(f"Active turn: {self.active_player} {turn_note}")
 
                 elif mtype == "STATE_UPDATE":
                     self._print_state_update(payload)
@@ -209,12 +223,19 @@ class HangmanClient:
                     return
 
     def input_loop(self) -> None:
-        print("Commands: <single letter a-z> | word <fullword> | quit")
+        print("Commands: <single letter a-z> | word <fullword> | quit (Ctrl+C simulates abrupt drop)")
         while self.running.is_set():
             try:
                 raw = input("> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                raw = "quit"
+            except KeyboardInterrupt:
+                print("\n[ABORT] Simulating abrupt disconnect...")
+                self.running.clear()
+                self.close()
+                break
+            except EOFError:
+                self.running.clear()
+                self.close()
+                break
 
             if not self.running.is_set():
                 break
