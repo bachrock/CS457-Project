@@ -127,6 +127,7 @@ class ClientSession:
             "wrong_letters": list(self.wrong_letters),
             "wrong_remaining": self.wrong_remaining,
             "status": self.status,
+            "connected": self.alive,
         }
 
 
@@ -136,6 +137,12 @@ class GameRoom:
         self.phase: str = "WAITING_FOR_PLAYERS"
         self.players: List[ClientSession] = []
         self.active_player: Optional[str] = None
+        self.last_move: Dict[str, Any] = {
+            "player_id": "SYSTEM",
+            "guess_type": "STATUS",
+            "guess": "",
+            "correct": True,
+        }
 
     def _send_raw(self, client: ClientSession, data: bytes) -> bool:
         """Send bytes to a single client while state_lock is held."""
@@ -146,7 +153,8 @@ class GameRoom:
             client.sock.settimeout(SEND_TIMEOUT_SEC)
             client.sock.sendall(data)
             return True
-        except OSError:
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            client.alive = False
             return False
         finally:
             try:
@@ -158,21 +166,44 @@ class GameRoom:
         msg = build_message("ERROR", "SERVER", {"code": code, "detail": detail})
         self._send_raw(client, msg)
 
-    def _close_socket_quietly(self, client: ClientSession) -> None:
-        client.alive = False
+    def _close_socket_quietly(self, sock: Optional[socket.socket]) -> None:
+        if sock is None:
+            return
         try:
-            client.sock.shutdown(socket.SHUT_RDWR)
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         try:
-            client.sock.close()
+            sock.close()
         except OSError:
             pass
+
+    def _players_snapshot_locked(self) -> Dict[str, dict]:
+        return {p.alias: p.to_player_state() for p in self.players if p.alias}
+
+    def _build_state_update_msg_locked(
+        self,
+        last_move: Optional[Dict[str, Any]] = None,
+        event: Optional[str] = None,
+        notice: Optional[str] = None,
+    ) -> bytes:
+        payload: Dict[str, Any] = {
+            "last_move": last_move if last_move is not None else dict(self.last_move),
+            "players": self._players_snapshot_locked(),
+            "active_player": self.active_player if self.active_player else "",
+            "room_phase": self.phase,
+        }
+        if event:
+            payload["event"] = event
+        if notice:
+            payload["notice"] = notice
+        return build_message("STATE_UPDATE", "SERVER", payload)
 
     def _reset_room_locked(self) -> None:
         """CLEANUP state: close sockets, wipe room state, return to WAITING_FOR_PLAYERS."""
         for p in self.players:
-            self._close_socket_quietly(p)
+            p.alive = False
+            self._close_socket_quietly(p.sock)
         self.players.clear()
         self.active_player = None
         self.phase = "WAITING_FOR_PLAYERS"
@@ -212,30 +243,85 @@ class GameRoom:
             return current.alias
         return None
 
-    def handle_message(self, client: ClientSession, msg: dict) -> bool:
+    def _reconnect_player_locked(
+        self, incoming: ClientSession, existing: ClientSession
+    ) -> Tuple[bool, Optional[ClientSession]]:
+        """Re-attach a disconnected player's socket to their existing in-memory session."""
+        old_sock = existing.sock
+        existing.sock = incoming.sock
+        existing.addr = incoming.addr
+        existing.alive = True
+        self._close_socket_quietly(old_sock)
+
+        opponent = next((p for p in self.players if p is not existing), None)
+        opp_name = opponent.alias if opponent and opponent.alias else ""
+        word_len = len(existing.secret_word)
+
+        start_sync = build_message(
+            "GAME_START",
+            "SERVER",
+            {
+                "your_role": existing.role or "Player",
+                "opponent": opp_name,
+                "word_length": word_len,
+                "opponent_word_length": word_len,
+                "max_wrong_guesses": MAX_WRONG_GUESSES,
+                "active_player": self.active_player or "",
+                "reconnected": True,
+            },
+        )
+        if not self._send_raw(existing, start_sync):
+            self._handle_disconnect_locked(existing, reason="OPPONENT_DROPPED")
+            return False, None
+
+        all_online = all(p.alive for p in self.players)
+        if all_online:
+            self.phase = "PLAYER_TURN"
+
+        reconnect_notice = f"Player '{existing.alias}' reconnected. Game state restored."
+        if all_online:
+            reconnect_notice += f" Resuming turn: {self.active_player}."
+
+        state_msg = self._build_state_update_msg_locked(
+            event="PLAYER_RECONNECTED",
+            notice=reconnect_notice,
+        )
+        if not self._send_raw(existing, state_msg):
+            self._handle_disconnect_locked(existing, reason="OPPONENT_DROPPED")
+            return False, None
+
+        if opponent and opponent.alive:
+            if not self._send_raw(opponent, state_msg):
+                self._handle_disconnect_locked(opponent, reason="OPPONENT_DROPPED")
+                if not existing.alive:
+                    return False, None
+
+        print(
+            f"[RECONNECT] '{existing.alias}' ({existing.role}) re-attached from {existing.addr} "
+            f"| Phase -> {self.phase} | Active turn: {self.active_player}"
+        )
+        return True, existing
+
+    def handle_message(self, client: ClientSession, msg: dict) -> Tuple[bool, ClientSession]:
         """
         Process a parsed message inside state_lock.
-        Returns False if this client's socket should terminate its loop.
+        Returns (keep_running, effective_session).
         """
         with self.lock:
             if not client.alive:
-                return False
+                return False, client
 
             msg_type = msg["msg_type"]
             sender_id = msg["player_id"]
             payload = msg["payload"]
 
-            # 1. Pre-registration (CONNECT expected)
+            # 1. Pre-registration (CONNECT expected, including reconnect to PAUSED_RECONNECT)
             if client.alias is None:
                 if msg_type != "CONNECT":
                     self._send_error(client, "INVALID_STATE", "Must send CONNECT first.")
-                    self._close_socket_quietly(client)
-                    return False
-
-                if self.phase not in ("WAITING_FOR_PLAYERS", "LOBBY_WAIT") or len(self.players) >= 2:
-                    self._send_error(client, "ROOM_FULL", "Game room already has two players.")
-                    self._close_socket_quietly(client)
-                    return False
+                    client.alive = False
+                    self._close_socket_quietly(client.sock)
+                    return False, client
 
                 if not ALIAS_PATTERN.match(sender_id):
                     self._send_error(
@@ -243,15 +329,29 @@ class GameRoom:
                         "MALFORMED_MESSAGE",
                         "Alias must be 1-12 chars (letters, digits, underscore).",
                     )
-                    self._close_socket_quietly(client)
-                    return False
+                    client.alive = False
+                    self._close_socket_quietly(client.sock)
+                    return False, client
 
-                if any(p.alias == sender_id for p in self.players):
+                existing = next((p for p in self.players if p.alias == sender_id), None)
+                if existing is not None:
+                    if not existing.alive and self.phase in ("PAUSED_RECONNECT", "PLAYER_TURN", "GAME_START"):
+                        ok, attached = self._reconnect_player_locked(client, existing)
+                        if not ok or attached is None:
+                            return False, client
+                        return True, attached
                     self._send_error(client, "DUPLICATE_ALIAS", f"Alias '{sender_id}' is already in use.")
-                    self._close_socket_quietly(client)
-                    return False
+                    client.alive = False
+                    self._close_socket_quietly(client.sock)
+                    return False, client
 
-                # Register valid player
+                if self.phase not in ("WAITING_FOR_PLAYERS", "LOBBY_WAIT") or len(self.players) >= 2:
+                    self._send_error(client, "ROOM_FULL", "Game room already has two players.")
+                    client.alive = False
+                    self._close_socket_quietly(client.sock)
+                    return False, client
+
+                # Register valid new player
                 client.alias = sender_id
                 if len(self.players) == 0:
                     client.role = "Player_1"
@@ -264,7 +364,7 @@ class GameRoom:
                     )
                     self._send_raw(client, lobby_msg)
                     print(f"[LOBBY] Player_1 '{client.alias}' joined from {client.addr}")
-                    return True
+                    return True, client
                 else:
                     client.role = "Player_2"
                     self.players.append(client)
@@ -275,6 +375,12 @@ class GameRoom:
                     p1.secret_word = shared_word
                     p2.secret_word = shared_word
                     self.active_player = p1.alias
+                    self.last_move = {
+                        "player_id": "SYSTEM",
+                        "guess_type": "START",
+                        "guess": "",
+                        "correct": True,
+                    }
 
                     start_p1 = build_message(
                         "GAME_START",
@@ -303,49 +409,54 @@ class GameRoom:
 
                     ok1 = self._send_raw(p1, start_p1)
                     ok2 = self._send_raw(p2, start_p2)
-                    if not (ok1 and ok2):
-                        survivor = p2.alias if not ok1 else p1.alias
-                        self._trigger_game_over_locked("FORFEIT", survivor, "OPPONENT_DROPPED")
-                        return False
+                    if not ok1 and ok2:
+                        self._handle_disconnect_locked(p1, reason="OPPONENT_DROPPED")
+                        return False, client
+                    if not ok2 and ok1:
+                        self._handle_disconnect_locked(p2, reason="OPPONENT_DROPPED")
+                        return False, client
+                    if not ok1 and not ok2:
+                        self._reset_room_locked()
+                        return False, client
 
                     self.phase = "PLAYER_TURN"
                     print(f"[GAME] Started: {p1.alias} vs {p2.alias} | Shared word: '{shared_word}'")
-                    return True
+                    return True, client
 
             # 2. Registered player envelope identity check
             if sender_id != client.alias:
                 self._send_error(client, "MALFORMED_MESSAGE", "player_id does not match registered alias.")
-                return True
+                return True, client
 
-            # 3. Graceful DISCONNECT
+            # 3. Explicit DISCONNECT -> pause and allow reconnect
             if msg_type == "DISCONNECT":
                 self._handle_disconnect_locked(client, reason="OPPONENT_QUIT")
-                return False
+                return False, client
 
             # 4. State check for MOVE
             if msg_type != "MOVE" or self.phase != "PLAYER_TURN":
                 self._send_error(client, "INVALID_STATE", f"Cannot process {msg_type} in state {self.phase}.")
-                return True
+                return True, client
 
             # 5. Turn check
             if self.active_player != client.alias:
                 self._send_error(client, "OUT_OF_TURN", f"It is {self.active_player}'s turn.")
-                return True
+                return True, client
 
             # 6. Guess validation
             guess_type = payload.get("guess_type")
             guess = payload.get("guess")
             if not isinstance(guess_type, str) or not isinstance(guess, str):
                 self._send_error(client, "INVALID_GUESS", "guess_type and guess must be strings.")
-                return True
+                return True, client
 
             if guess_type == "LETTER":
                 if not LETTER_PATTERN.match(guess):
                     self._send_error(client, "INVALID_GUESS", "LETTER guess must be a single lowercase a-z character.")
-                    return True
+                    return True, client
                 if guess in client.guessed_letters:
                     self._send_error(client, "ALREADY_GUESSED", f"Letter '{guess}' was already guessed.")
-                    return True
+                    return True, client
             elif guess_type == "WORD":
                 if not WORD_PATTERN.match(guess) or len(guess) != len(client.secret_word):
                     self._send_error(
@@ -353,10 +464,10 @@ class GameRoom:
                         "INVALID_GUESS",
                         f"WORD guess must be {len(client.secret_word)} lowercase a-z characters.",
                     )
-                    return True
+                    return True, client
             else:
                 self._send_error(client, "INVALID_GUESS", "guess_type must be 'LETTER' or 'WORD'.")
-                return True
+                return True, client
 
             # 7. EVALUATE_MOVE (Shared board state across both players)
             self.phase = "EVALUATE_MOVE"
@@ -388,39 +499,31 @@ class GameRoom:
 
             next_active = self._next_active_player_locked()
             self.active_player = next_active
+            self.last_move = {
+                "player_id": client.alias,
+                "guess_type": guess_type,
+                "guess": guess,
+                "correct": correct,
+            }
 
-            players_snapshot = {p.alias: p.to_player_state() for p in self.players if p.alias}
-            update_msg = build_message(
-                "STATE_UPDATE",
-                "SERVER",
-                {
-                    "last_move": {
-                        "player_id": client.alias,
-                        "guess_type": guess_type,
-                        "guess": guess,
-                        "correct": correct,
-                    },
-                    "players": players_snapshot,
-                    "active_player": next_active if next_active else "",
-                },
-            )
-
-            for p in self.players:
-                if not self._send_raw(p, update_msg):
-                    survivor = next((o.alias for o in self.players if o is not p), None)
-                    self._trigger_game_over_locked("FORFEIT", survivor, "OPPONENT_DROPPED")
-                    return False
+            update_msg = self._build_state_update_msg_locked(last_move=self.last_move)
+            for p in list(self.players):
+                if p.alive and not self._send_raw(p, update_msg):
+                    self._handle_disconnect_locked(p, reason="OPPONENT_DROPPED")
+                    if not client.alive:
+                        return False, client
 
             if won_by_word:
                 self._trigger_game_over_locked("WIN", client.alias, "WORD_GUESSED")
-                return False
+                return False, client
 
             if all(p.status == "ELIMINATED" for p in self.players):
                 self._trigger_game_over_locked("NO_WINNER", None, "BOTH_ELIMINATED")
-                return False
+                return False, client
 
-            self.phase = "PLAYER_TURN"
-            return True
+            if self.phase != "PAUSED_RECONNECT":
+                self.phase = "PLAYER_TURN"
+            return True, client
 
     def send_malformed_error(self, client: ClientSession, code: str, detail: str) -> None:
         with self.lock:
@@ -432,27 +535,44 @@ class GameRoom:
             self._handle_disconnect_locked(client, reason)
 
     def _handle_disconnect_locked(self, client: ClientSession, reason: str) -> None:
-        if not client.alive:
-            return
+        sock = client.sock
+        was_alive = client.alive
+        client.alive = False
+        self._close_socket_quietly(sock)
 
         if client not in self.players:
-            self._close_socket_quietly(client)
+            return
+
+        if not was_alive and self.phase == "PAUSED_RECONNECT":
             return
 
         if self.phase == "LOBBY_WAIT":
             print(f"[LOBBY] Player_1 '{client.alias}' left lobby.")
-            self._close_socket_quietly(client)
             self.players.clear()
             self.active_player = None
             self.phase = "WAITING_FOR_PLAYERS"
             return
 
-        if self.phase in ("GAME_START", "PLAYER_TURN", "EVALUATE_MOVE"):
-            survivor = next((p.alias for p in self.players if p is not client and p.alive), None)
-            self._trigger_game_over_locked("FORFEIT", survivor, reason)
+        if self.phase in ("GAME_START", "PLAYER_TURN", "EVALUATE_MOVE", "PAUSED_RECONNECT"):
+            self.phase = "PAUSED_RECONNECT"
+            print(
+                f"[DISCONNECT] Player '{client.alias}' ({client.role}) disconnected ({reason}). "
+                f"State -> PAUSED_RECONNECT | Preserved word='{client.secret_word}', "
+                f"turn='{self.active_player}'"
+            )
+            survivor = next((p for p in self.players if p is not client and p.alive), None)
+            if survivor is not None:
+                notice = (
+                    f"Player '{client.alias}' disconnected ({reason}). "
+                    f"Game paused in memory—waiting for '{client.alias}' to reconnect."
+                )
+                pause_msg = self._build_state_update_msg_locked(
+                    event="PLAYER_DISCONNECTED",
+                    notice=notice,
+                )
+                if not self._send_raw(survivor, pause_msg):
+                    self._handle_disconnect_locked(survivor, reason="OPPONENT_DROPPED")
             return
-
-        self._close_socket_quietly(client)
 
     def is_active_player(self, client: ClientSession) -> bool:
         with self.lock:
@@ -466,46 +586,53 @@ class GameRoom:
 
 def client_handler(room: GameRoom, client: ClientSession) -> None:
     buffer = bytearray()
+    current = client
     try:
-        while client.alive:
-            is_turn_wait = client.alias is None or room.is_active_player(client)
+        while current.alive:
+            is_turn_wait = current.alias is None or room.is_active_player(current)
             timeout_sec = TURN_TIMEOUT_SEC if is_turn_wait else 1.0
-            client.sock.settimeout(timeout_sec)
-
+            sock = current.sock
             try:
-                chunk = client.sock.recv(1024)
+                sock.settimeout(timeout_sec)
+                chunk = sock.recv(1024)
             except socket.timeout:
                 if timeout_sec == TURN_TIMEOUT_SEC:
-                    print(f"[TIMEOUT] Client {client.alias or client.addr} timed out (60s).")
-                    room.handle_disconnect(client, reason="OPPONENT_DROPPED")
+                    print(f"[TIMEOUT] Client {current.alias or current.addr} timed out (60s).")
+                    room.handle_disconnect(current, reason="TURN_TIMEOUT")
                     break
                 continue
-            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
-                room.handle_disconnect(client, reason="OPPONENT_DROPPED")
+            except ConnectionResetError as exc:
+                print(f"[SOCKET] ConnectionResetError from {current.alias or current.addr}: {exc}")
+                room.handle_disconnect(current, reason="OPPONENT_DROPPED")
+                break
+            except (BrokenPipeError, ConnectionAbortedError, OSError):
+                room.handle_disconnect(current, reason="OPPONENT_DROPPED")
                 break
 
             if not chunk:
-                room.handle_disconnect(client, reason="OPPONENT_DROPPED")
+                room.handle_disconnect(current, reason="OPPONENT_DROPPED")
                 break
 
             buffer.extend(chunk)
             lines, overflowed = extract_lines(buffer)
             if overflowed:
-                room.send_malformed_error(client, "MALFORMED_MESSAGE", "Message exceeded 1024 bytes.")
+                room.send_malformed_error(current, "MALFORMED_MESSAGE", "Message exceeded 1024 bytes.")
                 continue
 
             for line in lines:
                 parsed, err = parse_envelope(line)
                 if err is not None:
                     code, detail = err
-                    room.send_malformed_error(client, code, detail)
+                    room.send_malformed_error(current, code, detail)
                     continue
 
                 assert parsed is not None
-                if not room.handle_message(client, parsed):
+                keep, updated = room.handle_message(current, parsed)
+                current = updated
+                if not keep:
                     return
     finally:
-        room.handle_disconnect(client, reason="OPPONENT_DROPPED")
+        room.handle_disconnect(current, reason="OPPONENT_DROPPED")
 
 
 def parse_args() -> argparse.Namespace:
